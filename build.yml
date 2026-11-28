@@ -1,0 +1,530 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate project files
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'GLASS_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.fay.glassoverlay"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.fay.glassoverlay"
+                  minSdk = 31
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          GLASS_EOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'GLASS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".GlassService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="glass_overlay_panel" />
+                  </service>
+              </application>
+          </manifest>
+          GLASS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/fay/glassoverlay/GlassService.kt')"
+          cat > 'app/src/main/java/com/fay/glassoverlay/GlassService.kt' <<'GLASS_EOF'
+          package com.fay.glassoverlay
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.IBinder
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import java.util.function.Consumer
+
+          class GlassService : Service() {
+
+              companion object {
+                  const val ACTION_START = "com.fay.glassoverlay.START"
+                  const val ACTION_UPDATE = "com.fay.glassoverlay.UPDATE"
+                  const val ACTION_STOP = "com.fay.glassoverlay.STOP"
+                  private const val CHANNEL_ID = "glass_overlay"
+                  private const val NOTIF_ID = 1
+                  @Volatile var running = false
+              }
+
+              private lateinit var wm: WindowManager
+              private var panel: FrameLayout? = null
+              private var lp: WindowManager.LayoutParams? = null
+              private var blurSupported = true
+              private val blurListener = Consumer<Boolean> { enabled ->
+                  blurSupported = enabled
+                  applyStyle()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  blurSupported = wm.isCrossWindowBlurEnabled
+                  wm.addCrossWindowBlurEnabledListener(mainExecutor, blurListener)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      ACTION_STOP -> {
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+                      ACTION_UPDATE -> applyStyle()
+                      else -> {
+                          startForegroundNow()
+                          if (panel == null) buildPanel()
+                          running = true
+                      }
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun startForegroundNow() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL_ID, "Glass Overlay", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val stopIntent = PendingIntent.getService(
+                      this, 0,
+                      Intent(this, GlassService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val openIntent = PendingIntent.getActivity(
+                      this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val n = Notification.Builder(this, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .setContentTitle("Glass Overlay aktif")
+                      .setContentText("Ketuk untuk membuka pengaturan")
+                      .setContentIntent(openIntent)
+                      .addAction(Notification.Action.Builder(null, "Matikan", stopIntent).build())
+                      .setOngoing(true)
+                      .build()
+                  startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun buildPanel() {
+                  val sp = Prefs.sp(this)
+                  val params = WindowManager.LayoutParams(
+                      dp(sp.getInt("w", Prefs.DEF_W)),
+                      dp(sp.getInt("h", Prefs.DEF_H)),
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                          WindowManager.LayoutParams.FLAG_BLUR_BEHIND,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  params.gravity = Gravity.TOP or Gravity.START
+                  params.x = sp.getInt("x", dp(40))
+                  params.y = sp.getInt("y", dp(200))
+                  lp = params
+
+                  val root = FrameLayout(this)
+
+                  // Geser panel dengan satu jari
+                  var downX = 0f
+                  var downY = 0f
+                  var startX = 0
+                  var startY = 0
+                  root.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = e.rawX; downY = e.rawY
+                              startX = params.x; startY = params.y
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.x = startX + (e.rawX - downX).toInt()
+                              params.y = startY + (e.rawY - downY).toInt()
+                              wm.updateViewLayout(root, params)
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              sp.edit().putInt("x", params.x).putInt("y", params.y).apply()
+                          }
+                      }
+                      true
+                  }
+
+                  // Pegangan ubah ukuran di pojok kanan bawah
+                  val handle = View(this)
+                  handle.background = GradientDrawable().apply {
+                      shape = GradientDrawable.OVAL
+                      setColor(Color.argb(160, 255, 255, 255))
+                  }
+                  val hs = dp(28)
+                  root.addView(
+                      handle,
+                      FrameLayout.LayoutParams(hs, hs, Gravity.BOTTOM or Gravity.END).apply {
+                          setMargins(0, 0, dp(8), dp(8))
+                      }
+                  )
+                  var rw = 0
+                  var rh = 0
+                  handle.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = e.rawX; downY = e.rawY
+                              rw = params.width; rh = params.height
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.width = (rw + (e.rawX - downX).toInt()).coerceAtLeast(dp(100))
+                              params.height = (rh + (e.rawY - downY).toInt()).coerceAtLeast(dp(80))
+                              wm.updateViewLayout(root, params)
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              val d = resources.displayMetrics.density
+                              sp.edit()
+                                  .putInt("w", (params.width / d).toInt())
+                                  .putInt("h", (params.height / d).toInt())
+                                  .apply()
+                          }
+                      }
+                      true
+                  }
+
+                  panel = root
+                  wm.addView(root, params)
+                  applyStyle()
+              }
+
+              private fun applyStyle() {
+                  val root = panel ?: return
+                  val params = lp ?: return
+                  val sp = Prefs.sp(this)
+
+                  var alpha = sp.getInt("alpha", Prefs.DEF_ALPHA)
+                  // Kalau sistem mematikan blur (mis. mode hemat baterai), naikkan opasitas
+                  // supaya panel tetap terbaca.
+                  if (!blurSupported) alpha = alpha.coerceAtLeast(190)
+
+                  val rgb = when (sp.getInt("color", Prefs.DEF_COLOR)) {
+                      1 -> intArrayOf(0, 0, 0)
+                      2 -> intArrayOf(59, 130, 246)
+                      else -> intArrayOf(255, 255, 255)
+                  }
+                  val top = Color.argb((alpha + 35).coerceAtMost(255), rgb[0], rgb[1], rgb[2])
+                  val bottom = Color.argb(alpha, rgb[0], rgb[1], rgb[2])
+                  root.background = GradientDrawable(
+                      GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(top, bottom)
+                  ).apply {
+                      setStroke(dp(1), Color.argb(110, 255, 255, 255))
+                  }
+
+                  params.blurBehindRadius = sp.getInt("blur", Prefs.DEF_BLUR)
+                  params.width = dp(sp.getInt("w", Prefs.DEF_W))
+                  params.height = dp(sp.getInt("h", Prefs.DEF_H))
+                  wm.updateViewLayout(root, params)
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  wm.removeCrossWindowBlurEnabledListener(blurListener)
+                  panel?.let {
+                      try { wm.removeView(it) } catch (_: Exception) {}
+                  }
+                  panel = null
+                  super.onDestroy()
+              }
+          }
+          GLASS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/fay/glassoverlay/MainActivity.kt')"
+          cat > 'app/src/main/java/com/fay/glassoverlay/MainActivity.kt' <<'GLASS_EOF'
+          package com.fay.glassoverlay
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.RadioButton
+          import android.widget.RadioGroup
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val sp = Prefs.sp(this)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+
+                  col.addView(TextView(this).apply {
+                      text = "Glass Overlay"
+                      textSize = 26f
+                  })
+                  status = TextView(this).apply { setPadding(0, pad / 2, 0, pad) }
+                  col.addView(status)
+
+                  col.addView(Button(this).apply {
+                      text = "1. Izinkan tampil di atas aplikasi lain"
+                      setOnClickListener {
+                          startActivity(
+                              Intent(
+                                  Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:$packageName")
+                              )
+                          )
+                      }
+                  })
+
+                  col.addView(Button(this).apply {
+                      text = "2. Izinkan notifikasi"
+                      setOnClickListener {
+                          if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                              != PackageManager.PERMISSION_GRANTED
+                          ) {
+                              requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                          }
+                      }
+                  })
+
+                  col.addView(label("Kekuatan blur"))
+                  col.addView(seek(sp.getInt("blur", Prefs.DEF_BLUR), 150) { sp.edit().putInt("blur", it).apply(); push() })
+
+                  col.addView(label("Opasitas warna kaca"))
+                  col.addView(seek(sp.getInt("alpha", Prefs.DEF_ALPHA), 255) { sp.edit().putInt("alpha", it).apply(); push() })
+
+                  col.addView(label("Lebar panel (dp)"))
+                  col.addView(seek(sp.getInt("w", Prefs.DEF_W), 500) {
+                      sp.edit().putInt("w", it.coerceAtLeast(100)).apply(); push()
+                  })
+
+                  col.addView(label("Tinggi panel (dp)"))
+                  col.addView(seek(sp.getInt("h", Prefs.DEF_H), 700) {
+                      sp.edit().putInt("h", it.coerceAtLeast(80)).apply(); push()
+                  })
+
+                  col.addView(label("Warna"))
+                  val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+                  listOf("Putih", "Hitam", "Biru").forEachIndexed { i, name ->
+                      rg.addView(RadioButton(this).apply { text = name; id = 100 + i })
+                  }
+                  rg.check(100 + sp.getInt("color", Prefs.DEF_COLOR))
+                  rg.setOnCheckedChangeListener { _, id ->
+                      sp.edit().putInt("color", id - 100).apply(); push()
+                  }
+                  col.addView(rg)
+
+                  col.addView(Button(this).apply {
+                      text = "NYALAKAN"
+                      setOnClickListener { start() }
+                  })
+                  col.addView(Button(this).apply {
+                      text = "MATIKAN"
+                      setOnClickListener {
+                          startService(Intent(this@MainActivity, GlassService::class.java).setAction(GlassService.ACTION_STOP))
+                          refresh()
+                      }
+                  })
+
+                  col.addView(TextView(this).apply {
+                      setPadding(0, pad, 0, 0)
+                      text = "Tips: seret panel dengan satu jari. Seret bulatan putih di pojok " +
+                          "kanan bawah untuk mengubah ukuran. Blur hanya bekerja kalau HP " +
+                          "mendukung blur antar jendela dan mode hemat baterai mati."
+                  })
+
+                  setContentView(ScrollView(this).apply { addView(col) })
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun label(t: String) = TextView(this).apply {
+                  text = t
+                  setPadding(0, 24, 0, 0)
+              }
+
+              private fun seek(initial: Int, max: Int, onChange: (Int) -> Unit) = SeekBar(this).apply {
+                  this.max = max
+                  progress = initial
+                  setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                          if (fromUser) onChange(p)
+                      }
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+              }
+
+              private fun push() {
+                  if (GlassService.running) {
+                      startService(Intent(this, GlassService::class.java).setAction(GlassService.ACTION_UPDATE))
+                  }
+              }
+
+              private fun start() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      status.text = "Izin overlay belum diberikan. Tekan tombol 1 dulu."
+                      return
+                  }
+                  startForegroundService(Intent(this, GlassService::class.java).setAction(GlassService.ACTION_START))
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  val overlay = if (Settings.canDrawOverlays(this)) "OK" else "belum"
+                  val blur = if (wm.isCrossWindowBlurEnabled) "didukung" else "dimatikan sistem"
+                  status.text = "Izin overlay: $overlay\nBlur sistem: $blur\n" +
+                      "Status: " + if (GlassService.running) "aktif" else "mati"
+              }
+          }
+          GLASS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/fay/glassoverlay/Prefs.kt')"
+          cat > 'app/src/main/java/com/fay/glassoverlay/Prefs.kt' <<'GLASS_EOF'
+          package com.fay.glassoverlay
+
+          import android.content.Context
+          import android.content.SharedPreferences
+
+          object Prefs {
+              fun sp(c: Context): SharedPreferences =
+                  c.getSharedPreferences("glass", Context.MODE_PRIVATE)
+
+              // Nilai default
+              const val DEF_BLUR = 40      // radius blur (px)
+              const val DEF_ALPHA = 60     // 0..255 opasitas warna kaca
+              const val DEF_W = 300        // lebar panel (dp)
+              const val DEF_H = 200        // tinggi panel (dp)
+              const val DEF_COLOR = 0      // 0 putih, 1 hitam, 2 biru
+          }
+          GLASS_EOF
+          mkdir -p "$(dirname 'app/src/main/res/values/strings.xml')"
+          cat > 'app/src/main/res/values/strings.xml' <<'GLASS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Glass Overlay</string>
+          </resources>
+          GLASS_EOF
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'GLASS_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          GLASS_EOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'GLASS_EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          kotlin.code.style=official
+          GLASS_EOF
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'GLASS_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "GlassOverlay"
+          include(":app")
+          GLASS_EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlassOverlay-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
